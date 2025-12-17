@@ -232,4 +232,81 @@ class TSSkinnedMesh(TSMesh):
 
         ts_alloc.check_guard()
 
-    
+class TSSortedMesh(TSMesh):
+    def __init__(self):
+        super().__init__()
+
+    def assemble(self, ts_alloc, version):
+        super().assemble(ts_alloc, version)
+
+        # Read sorted mesh specific data
+        num_clusters = ts_alloc.read32()
+        # Each cluster is 8 S32s: startPrimitive, endPrimitive, normal.x, normal.y, normal.z, k, frontCluster, backCluster
+        ts_alloc.skip32(num_clusters * 8)
+
+        sz = ts_alloc.read32()
+        ts_alloc.skip32(sz)  # startCluster array
+
+        sz = ts_alloc.read32()
+        ts_alloc.skip32(sz)  # firstVerts array
+
+        sz = ts_alloc.read32()
+        ts_alloc.skip32(sz)  # numVerts array
+
+        sz = ts_alloc.read32()
+        ts_alloc.skip32(sz)  # firstTVerts array
+
+        always_write_depth = ts_alloc.read32()
+
+        ts_alloc.check_guard()
+
+
+class TSDecalMesh:
+    """
+    Decal mesh type - deprecated in DTS format.
+
+    Decal meshes don't contain their own geometry; they reference a target mesh
+    and project decals onto it using texture generation coordinates. Since decals
+    are deprecated and can't be meaningfully exported, we just skip over the data.
+    """
+    def __init__(self):
+        pass
+
+    def assemble(self, ts_alloc, version):
+        # For version < 20, there's extra legacy mesh data
+        if version < 20:
+            ts_alloc.check_guard()
+            ts_alloc.skip32(15)  # empty mesh data
+
+        # Read primitives
+        # Each primitive has: start (S16), numElements (S16), matIndex (S32)
+        num_primitives = ts_alloc.read32()
+        for _ in range(num_primitives):
+            ts_alloc.skip16(2)   # start, numElements (S16)
+            ts_alloc.skip32(1)   # matIndex (S32)
+        # Note: C++ calls align32() here, but Python's align32() is a no-op
+        # and standard mesh parsing works without it, so we skip it too
+
+        # Read indices
+        num_indices = ts_alloc.read32()
+        ts_alloc.skip16(num_indices)
+        # Note: Same as above - skip alignment to match Python's standard mesh behavior
+
+        # For version < 20, more legacy mesh data
+        if version < 20:
+            ts_alloc.skip32(3)
+            ts_alloc.check_guard()
+
+        # Read startPrimitive array (also determines texgen array sizes)
+        num_start_primitives = ts_alloc.read32()
+        ts_alloc.skip32(num_start_primitives)
+
+        # For version >= 19, read texgen arrays (Point4F = 4 floats each)
+        if version >= 19:
+            ts_alloc.skip32(num_start_primitives * 4)  # texgenS
+            ts_alloc.skip32(num_start_primitives * 4)  # texgenT
+
+        # Material index
+        ts_alloc.skip32(1)
+
+        ts_alloc.check_guard()

@@ -110,5 +110,6 @@ class TSAlloc:
         return True
 
     def align32(self):
-        # no-op, but this is called so keep it
+        # No-op: The DTS file format and existing parsing code are structured
+        # such that 16-bit reads naturally align without explicit padding.
         pass

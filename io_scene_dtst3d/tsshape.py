@@ -6,7 +6,7 @@ from io_scene_dtst3d.tsalloc import *
 from io_scene_dtst3d.tsmateriallist import *
 from io_scene_dtst3d.integerset import *
 
-#from tsmesh import *
+
 class MeshType:
     StandardMeshType = 0
     SkinMeshType = 1
@@ -151,6 +151,23 @@ class ShapeSequence:
         self.frame_matters : TSIntegerSet = TSIntegerSet() # set of objects
         self.mat_frame_matters : TSIntegerSet = TSIntegerSet() # set of objects
 
+    def animates_scale(self) -> bool:
+        return (self.flags & SequenceFlags.AnyScale) != 0
+
+    def animates_uniform_scale(self) -> bool:
+        return (self.flags & SequenceFlags.UniformScale) != 0
+
+    def animates_aligned_scale(self) -> bool:
+        return (self.flags & SequenceFlags.AlignedScale) != 0
+
+    def animates_arbitrary_scale(self) -> bool:
+        return (self.flags & SequenceFlags.ArbitraryScale) != 0
+
+    def is_cyclic(self) -> bool:
+        return (self.flags & SequenceFlags.Cyclic) != 0
+
+    def is_blend(self) -> bool:
+        return (self.flags & SequenceFlags.Blend) != 0
 
     def read(self, stream : BinaryIO, version):
         reader = stream
@@ -225,6 +242,16 @@ class TSShape:
         self._sub_shape_first_object : List[int] = []
         self._sub_shape_num_objects : List[int] = []
 
+        # Animation keyframe data
+        self._node_rotations: List[TQuaternion16] = []  # All rotation keyframes (all sequences)
+        self._node_translations: List[tuple] = []  # All translation keyframes (all sequences)
+        self._node_uniform_scales: List[float] = []  # Uniform scale keyframes
+        self._node_aligned_scales: List[tuple] = []  # Aligned (xyz) scale keyframes
+        self._node_arbitrary_scale_factors: List[tuple] = []  # Arbitrary scale factors
+        self._node_arbitrary_scale_rots: List[TQuaternion16] = []  # Arbitrary scale rotations
+        self._ground_translations: List[tuple] = []  # Ground transform translations
+        self._ground_rotations: List[TQuaternion16] = []  # Ground transform rotations
+
     @property
     def sequences(self) -> List[ShapeSequence]:
         return self._sequences
@@ -252,6 +279,64 @@ class TSShape:
     @property
     def names(self) -> List[str]:
         return self._names
+
+    @property
+    def node_rotations(self) -> List[TQuaternion16]:
+        return self._node_rotations
+
+    @property
+    def node_translations(self) -> List[tuple]:
+        return self._node_translations
+
+    def get_rotation(self, seq: ShapeSequence, keyframe_num: int, rot_num: int) -> TQuaternionF:
+        """Get rotation keyframe for a sequence.
+
+        Args:
+            seq: The sequence
+            keyframe_num: The keyframe index within the sequence (0 to num_keyframes-1)
+            rot_num: The index of the node in the sequence's rotation_matters set
+                     (i.e., which animated node, not the global node index)
+
+        Returns:
+            The rotation as a TQuaternionF
+        """
+        index = seq.base_rotation + rot_num * seq.num_keyframes + keyframe_num
+        return self._node_rotations[index].to_quat_f()
+
+    def get_translation(self, seq: ShapeSequence, keyframe_num: int, tran_num: int) -> tuple:
+        """Get translation keyframe for a sequence.
+
+        Args:
+            seq: The sequence
+            keyframe_num: The keyframe index within the sequence
+            tran_num: The index of the node in the sequence's translation_matters set
+
+        Returns:
+            The translation as a (x, y, z) tuple
+        """
+        index = seq.base_translation + tran_num * seq.num_keyframes + keyframe_num
+        return self._node_translations[index]
+
+    def get_uniform_scale(self, seq: ShapeSequence, keyframe_num: int, scale_num: int) -> float:
+        """Get uniform scale keyframe for a sequence."""
+        index = seq.base_scale + scale_num * seq.num_keyframes + keyframe_num
+        return self._node_uniform_scales[index]
+
+    def get_aligned_scale(self, seq: ShapeSequence, keyframe_num: int, scale_num: int) -> tuple:
+        """Get aligned scale keyframe for a sequence."""
+        index = seq.base_scale + scale_num * seq.num_keyframes + keyframe_num
+        return self._node_aligned_scales[index]
+
+    def get_arbitrary_scale(self, seq: ShapeSequence, keyframe_num: int, scale_num: int) -> tuple:
+        """Get arbitrary scale keyframe for a sequence.
+
+        Returns:
+            Tuple of (scale_factors, rotation) where scale_factors is (x,y,z) and
+            rotation is a TQuaternionF
+        """
+        index = seq.base_scale + scale_num * seq.num_keyframes + keyframe_num
+        return (self._node_arbitrary_scale_factors[index],
+                self._node_arbitrary_scale_rots[index].to_quat_f())
 
     def get_sub_shape_for_node(self, node_index) -> int:
         for x in range(len(self._sub_shape_first_node)):
@@ -383,8 +468,8 @@ class TSShape:
 
         ts_alloc.check_guard()
 
-        # Deprecated IFL decals
-        for _ in range(num_decals):
+        # Deprecated IFL materials
+        for _ in range(num_ifl_materials):
             for _ in range(5):
                 ts_alloc.read32()
 
@@ -407,53 +492,71 @@ class TSShape:
             ts_alloc.read32()  # deprecated subShapeNumDecals
         ts_alloc.check_guard()
 
-        # Default rotations and translations
-        for x in range(num_nodes):
-            quat = TQuaternion16(ts_alloc.read16(), ts_alloc.read16(), ts_alloc.read16(), ts_alloc.read16())
-            self._nodes[x].rotation = quat
-                
+        # Default rotations and translations (bulk read for performance)
+        if num_nodes > 0:
+            rot_data = ts_alloc.read16_list(num_nodes * 4)
+            for x in range(num_nodes):
+                i = x * 4
+                self._nodes[x].rotation = TQuaternion16(rot_data[i], rot_data[i+1], rot_data[i+2], rot_data[i+3])
+
         ts_alloc.align32()
 
-        for x in range(num_nodes):
-            self._nodes[x].translation = (ts_alloc.read_float(), ts_alloc.read_float(), ts_alloc.read_float())
+        if num_nodes > 0:
+            trans_data = ts_alloc.read_float_list(num_nodes * 3)
+            for x in range(num_nodes):
+                i = x * 3
+                self._nodes[x].translation = (trans_data[i], trans_data[i+1], trans_data[i+2])
 
-        # Node sequence data
-        for _ in range(num_node_trans):
-            for _ in range(3):
-                ts_alloc.read32()
+        # Node sequence data - store keyframe data for animations
+        # Use bulk reads for performance (much faster than individual reads)
 
-        for _ in range(num_node_rots):
-            for _ in range(4):
-                ts_alloc.read16()
+        # Translations are stored as Point3F (3 floats)
+        if num_node_trans > 0:
+            trans_data = ts_alloc.read_float_list(num_node_trans * 3)
+            for i in range(0, num_node_trans * 3, 3):
+                self._node_translations.append((trans_data[i], trans_data[i+1], trans_data[i+2]))
+
+        # Rotations are stored as Quat16 (4 signed 16-bit values)
+        if num_node_rots > 0:
+            rot_data = ts_alloc.read16_list(num_node_rots * 4)
+            for i in range(0, num_node_rots * 4, 4):
+                self._node_rotations.append(TQuaternion16(rot_data[i], rot_data[i+1], rot_data[i+2], rot_data[i+3]))
 
         ts_alloc.align32()
         ts_alloc.check_guard()
 
         if version > 21:
-            for _ in range(num_node_uniform_scales):
-                ts_alloc.read32()
+            # Uniform scales - single float per keyframe
+            if num_node_uniform_scales > 0:
+                self._node_uniform_scales = ts_alloc.read_float_list(num_node_uniform_scales)
 
-            for _ in range(num_node_aligned_scales):
-                for _ in range(3):
-                    ts_alloc.read32()
+            # Aligned scales - Point3F (3 floats) per keyframe
+            if num_node_aligned_scales > 0:
+                scale_data = ts_alloc.read_float_list(num_node_aligned_scales * 3)
+                for i in range(0, num_node_aligned_scales * 3, 3):
+                    self._node_aligned_scales.append((scale_data[i], scale_data[i+1], scale_data[i+2]))
 
-            for _ in range(num_node_arbitrary_scales):
-                for _ in range(3):
-                    ts_alloc.read32()
-            for _ in range(num_node_arbitrary_scales):
-                for _ in range(4):
-                    ts_alloc.read16()
+            # Arbitrary scales - scale factors (Point3F) and rotation (Quat16)
+            if num_node_arbitrary_scales > 0:
+                scale_data = ts_alloc.read_float_list(num_node_arbitrary_scales * 3)
+                for i in range(0, num_node_arbitrary_scales * 3, 3):
+                    self._node_arbitrary_scale_factors.append((scale_data[i], scale_data[i+1], scale_data[i+2]))
+                rot_data = ts_alloc.read16_list(num_node_arbitrary_scales * 4)
+                for i in range(0, num_node_arbitrary_scales * 4, 4):
+                    self._node_arbitrary_scale_rots.append(TQuaternion16(rot_data[i], rot_data[i+1], rot_data[i+2], rot_data[i+3]))
 
             ts_alloc.align32()
             ts_alloc.check_guard()
 
         if version > 23:
-            for _ in range(num_ground_frames):
-                for _ in range(3):
-                    ts_alloc.read32()
-            for _ in range(num_ground_frames):
-                for _ in range(4):
-                    ts_alloc.read16()
+            # Ground transform keyframes
+            if num_ground_frames > 0:
+                trans_data = ts_alloc.read_float_list(num_ground_frames * 3)
+                for i in range(0, num_ground_frames * 3, 3):
+                    self._ground_translations.append((trans_data[i], trans_data[i+1], trans_data[i+2]))
+                rot_data = ts_alloc.read16_list(num_ground_frames * 4)
+                for i in range(0, num_ground_frames * 4, 4):
+                    self._ground_rotations.append(TQuaternion16(rot_data[i], rot_data[i+1], rot_data[i+2], rot_data[i+3]))
             ts_alloc.align32()
             ts_alloc.check_guard()
 
@@ -499,6 +602,16 @@ class TSShape:
                 mesh = TSSkinnedMesh()
                 mesh.assemble(ts_alloc, version)
                 self._meshes.append(mesh)
+            elif mesh_type == MeshType.SortedMeshType:
+                mesh = TSSortedMesh()
+                mesh.assemble(ts_alloc, version)
+                self._meshes.append(mesh)
+            elif mesh_type == MeshType.DecalMeshType:
+                # Decal meshes are deprecated and don't contain exportable geometry.
+                # We parse them to advance the buffer pointers but append a null mesh.
+                decal_mesh = TSDecalMesh()
+                decal_mesh.assemble(ts_alloc, version)
+                self._meshes.append(TSNullMesh())  # Treat as null for export purposes
             else:
                 raise NotImplementedError(f"Can't parse mesh of type {mesh_type}")
 
@@ -518,15 +631,22 @@ class TSShape:
         ts_alloc.check_guard()
 
         if version < 23:
-            # read skinned meshes from old versions
-            ts_alloc.skip32(num_skins) # detail first skin
-            ts_alloc.skip32(num_skins) # detail num skins
+            # read skinned meshes from old versions (versions 19-22)
+            # Note: There are 2 guards in this section
 
+            # Read detail first skin and detail num skins arrays
+            num_details = len(self._details)
+            ts_alloc.skip32(num_details)  # detail first skin
+            ts_alloc.skip32(num_details)  # detail num skins
+
+            # Guard #1 - after detail arrays
             ts_alloc.check_guard()
 
+            # Read skinned meshes
             for _ in range(num_skins):
                 mesh = TSSkinnedMesh()
                 mesh.assemble(ts_alloc, version)
                 self._meshes.append(mesh)
 
+            # Guard #2 - after reading skins
             ts_alloc.check_guard()

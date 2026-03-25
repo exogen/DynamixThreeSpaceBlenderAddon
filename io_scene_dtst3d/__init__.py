@@ -40,6 +40,18 @@ class ImportDTS(bpy.types.Operator, ImportHelper):
         description="The DTS format requires discontinuous normals, UVs, and other vertex attributes to be stored as separate vertices as required for rendering on typical graphics hardware. This option attempts to combine co-located vertices where possible.",
         default=True,
         )
+
+    import_sequences: BoolProperty(
+        name="Import Sequences",
+        description="Auto-discover and import .dsq sequence files from the same directory",
+        default=True,
+        )
+
+    dsq_name_from_filename: BoolProperty(
+        name="DSQ Names from Filename",
+        description="Derive sequence names from DSQ filenames instead of the internal name stored in the file. Fixes naming bugs in some original game files (e.g. bioderm models)",
+        default=False,
+        )
     
     def execute(self, context):
         from . import import_dts

@@ -23,6 +23,14 @@ class TSIntegerSet:
         for x in range(sz):
             self.values[x] = struct.unpack('<L', reader.read(4))[0]
 
+    def set_bit(self, index: int):
+        """Set a bit at the given index."""
+        word_index = index >> 5  # divide by 32
+        bit_index = index & 31  # mod 32
+        while word_index >= len(self.values):
+            self.values.extend([0] * 32)
+        self.values[word_index] |= (1 << bit_index)
+
     def test(self, index: int) -> bool:
         """Test if a bit is set."""
         word_index = index >> 5  # divide by 32

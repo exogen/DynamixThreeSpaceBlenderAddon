@@ -199,6 +199,31 @@ class TSMesh:
 class TSSkinnedMesh(TSMesh):
     def __init__(self):
         super().__init__()
+        self._initial_transforms = []  # List of 4x4 matrices (as 16-float tuples)
+        self._vertex_indices = []      # Per-influence: which vertex
+        self._bone_indices = []        # Per-influence: which bone (local index)
+        self._weights = []             # Per-influence: weight value
+        self._node_indices = []        # Maps local bone index → global node index
+
+    @property
+    def initial_transforms(self):
+        return self._initial_transforms
+
+    @property
+    def vertex_indices(self):
+        return self._vertex_indices
+
+    @property
+    def bone_indices(self):
+        return self._bone_indices
+
+    @property
+    def weights(self):
+        return self._weights
+
+    @property
+    def node_indices(self):
+        return self._node_indices
 
     def assemble(self, ts_alloc, version):
         super().assemble(ts_alloc, version)
@@ -206,29 +231,34 @@ class TSSkinnedMesh(TSMesh):
         maxBones = -1 if version < 27 else ts_alloc.read32()
 
         if version < 27:
-            # get initial verts
+            # get initial verts (bind-pose positions, same as base verts)
             sz = ts_alloc.read32()
             if self._parent_mesh < 0:
-                ts_alloc.skip32(sz * 3) # initial verts
+                ts_alloc.skip32(sz * 3)  # initial verts
 
             if version > 21:
                 if self._parent_mesh < 0:
-                    ts_alloc.skip32(sz * 3) # normals
-                    ts_alloc.skip8(sz) # encoded normals
+                    ts_alloc.skip32(sz * 3)  # normals
+                    ts_alloc.skip8(sz)  # encoded normals
             else:
                 if self._parent_mesh < 0:
-                    ts_alloc.skip32(sz * 3) # normals
+                    ts_alloc.skip32(sz * 3)  # normals
 
-        sz = ts_alloc.read32()
-        ts_alloc.skip32(16 * sz) # initial transforms
+        # Initial transforms (inverse bind matrices), 4x4 matrix per bone
+        num_transforms = ts_alloc.read32()
+        for _ in range(num_transforms):
+            mat = tuple(ts_alloc.read_float_list(16))
+            self._initial_transforms.append(mat)
 
-        sz = ts_alloc.read32()
-        ts_alloc.skip32(sz) # vertex index list
-        ts_alloc.skip32(sz) # bone index list
-        ts_alloc.skip32(sz) # weight list
+        # Skinning influences: vertex index, bone index, weight (all same count)
+        num_influences = ts_alloc.read32()
+        self._vertex_indices = ts_alloc.read32_list(num_influences)
+        self._bone_indices = ts_alloc.read32_list(num_influences)
+        self._weights = ts_alloc.read_float_list(num_influences)
 
-        sz = ts_alloc.read32()
-        ts_alloc.skip32(sz) # node index list
+        # Node index mapping: local bone index → global node index
+        num_nodes = ts_alloc.read32()
+        self._node_indices = ts_alloc.read32_list(num_nodes)
 
         ts_alloc.check_guard()
 

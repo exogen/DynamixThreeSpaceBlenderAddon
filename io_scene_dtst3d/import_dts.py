@@ -573,9 +573,6 @@ def create_animations_for_armature(shape, armature_obj, bone_name_to_node):
             fc.update()
             continue
 
-        print(f"Creating animation '{seq_name}': {seq.num_keyframes} keyframes, "
-              f"{seq.rotation_matters.count()} rot nodes, {seq.translation_matters.count()} trans nodes")
-
         # Create a new action for this sequence
         action = bpy.data.actions.new(name=seq_name)
         action.use_fake_user = True  # Prevent deletion
@@ -583,6 +580,14 @@ def create_animations_for_armature(shape, armature_obj, bone_name_to_node):
         # Calculate frame rate (assume 30 fps for now)
         fps = 30.0
         is_cyclic = seq.is_cyclic()
+        is_blend = seq.is_blend()
+
+        flags_str = []
+        if is_cyclic: flags_str.append("cyclic")
+        if is_blend: flags_str.append("blend")
+        flags_info = f" [{', '.join(flags_str)}]" if flags_str else ""
+        print(f"Creating animation '{seq_name}'{flags_info}: {seq.num_keyframes} keyframes, "
+              f"{seq.rotation_matters.count()} rot nodes, {seq.translation_matters.count()} trans nodes")
 
         # Cyclic sequences have N intervals for N keyframes (the Nth interval
         # wraps from kf[N-1] back to kf[0]). Non-cyclic have N-1 intervals.
@@ -591,11 +596,18 @@ def create_animations_for_armature(shape, armature_obj, bone_name_to_node):
         else:
             frame_duration = seq.duration / max(seq.num_keyframes - 1, 1) if seq.num_keyframes > 1 else seq.duration
 
-        # DTS animation keyframes are absolute local transforms that replace the
-        # node's default transform. Blender's pose channels are relative to the
-        # bone's rest pose. Since our rest pose IS the DTS default, we compute:
+        # For normal (non-blend) sequences, DTS keyframes are absolute local
+        # transforms that replace the node's default. Blender pose channels are
+        # relative to the bone's rest pose (which IS the DTS default), so:
         #   pose_rotation    = default_local_rot⁻¹ * anim_local_rot
         #   pose_translation = default_local_rot⁻¹ @ (anim_local_pos - default_local_pos)
+        #
+        # For blend sequences (SequenceFlags.Blend / 0x8), keyframes are DELTA
+        # transforms that get right-multiplied onto the existing node transform:
+        #   mNodeTransforms[i] = mNodeTransforms[i] * blendMatrix
+        # The deltas are already relative to identity, so in Blender's pose
+        # space (also relative to rest) we use them directly after coordinate
+        # conversion — no default transform subtraction needed.
 
         # Process rotation keyframes
         # Use bulk keyframe insertion for performance (10-100x faster than insert())
@@ -607,10 +619,11 @@ def create_animations_for_armature(shape, armature_obj, bone_name_to_node):
                     rot_num += 1
                     continue
 
-                # Default local rotation for this node
+                # Default local rotation for this node (not needed for blend)
                 node = shape.nodes[node_index]
-                default_rot = dts_quat_to_blender_quat(node.rotation.to_quat_f())
-                default_rot_inv = default_rot.inverted()
+                if not is_blend:
+                    default_rot = dts_quat_to_blender_quat(node.rotation.to_quat_f())
+                    default_rot_inv = default_rot.inverted()
 
                 # Create F-curves for quaternion rotation (w, x, y, z)
                 data_path = f'pose.bones["{bone_name}"].rotation_quaternion'
@@ -633,10 +646,10 @@ def create_animations_for_armature(shape, armature_obj, bone_name_to_node):
                 for keyframe_num in range(seq.num_keyframes):
                     frame = keyframe_num * frame_duration * fps
 
-                    # Get absolute local rotation, convert to delta from rest
                     anim_rot = dts_quat_to_blender_quat(
                         shape.get_rotation(seq, keyframe_num, rot_num))
-                    pose_rot = default_rot_inv @ anim_rot
+                    # Blend: delta used directly; normal: convert absolute to pose-relative
+                    pose_rot = anim_rot if is_blend else default_rot_inv @ anim_rot
 
                     # Flip quaternion sign if needed for consistent interpolation
                     if prev_rot is not None and pose_rot.dot(prev_rot) < 0:
@@ -654,7 +667,7 @@ def create_animations_for_armature(shape, armature_obj, bone_name_to_node):
                     wrap_frame = seq.num_keyframes * frame_duration * fps
                     anim_rot = dts_quat_to_blender_quat(
                         shape.get_rotation(seq, 0, rot_num))
-                    pose_rot = default_rot_inv @ anim_rot
+                    pose_rot = anim_rot if is_blend else default_rot_inv @ anim_rot
                     if prev_rot is not None and pose_rot.dot(prev_rot) < 0:
                         pose_rot.negate()
                     kf_idx = seq.num_keyframes
@@ -678,11 +691,12 @@ def create_animations_for_armature(shape, armature_obj, bone_name_to_node):
                     trans_num += 1
                     continue
 
-                # Default local transform for this node
+                # Default local transform for this node (not needed for blend)
                 node = shape.nodes[node_index]
-                default_trans = dts_trans_to_blender_vec(node.translation)
-                default_rot_inv = dts_quat_to_blender_quat(
-                    node.rotation.to_quat_f()).inverted()
+                if not is_blend:
+                    default_trans = dts_trans_to_blender_vec(node.translation)
+                    default_rot_inv = dts_quat_to_blender_quat(
+                        node.rotation.to_quat_f()).inverted()
 
                 # Create F-curves for location (x, y, z)
                 data_path = f'pose.bones["{bone_name}"].location'
@@ -697,10 +711,10 @@ def create_animations_for_armature(shape, armature_obj, bone_name_to_node):
                 for keyframe_num in range(seq.num_keyframes):
                     frame = keyframe_num * frame_duration * fps
 
-                    # Absolute local translation → delta in bone-local space
                     anim_trans = dts_trans_to_blender_vec(
                         shape.get_translation(seq, keyframe_num, trans_num))
-                    pose_loc = default_rot_inv @ (anim_trans - default_trans)
+                    # Blend: delta used directly; normal: convert absolute to pose-relative
+                    pose_loc = anim_trans if is_blend else default_rot_inv @ (anim_trans - default_trans)
 
                     # Set keyframe coordinates
                     fcurves[0].keyframe_points[keyframe_num].co = (frame, pose_loc.x)
@@ -712,7 +726,7 @@ def create_animations_for_armature(shape, armature_obj, bone_name_to_node):
                     wrap_frame = seq.num_keyframes * frame_duration * fps
                     anim_trans = dts_trans_to_blender_vec(
                         shape.get_translation(seq, 0, trans_num))
-                    pose_loc = default_rot_inv @ (anim_trans - default_trans)
+                    pose_loc = anim_trans if is_blend else default_rot_inv @ (anim_trans - default_trans)
                     kf_idx = seq.num_keyframes
                     fcurves[0].keyframe_points[kf_idx].co = (wrap_frame, pose_loc.x)
                     fcurves[1].keyframe_points[kf_idx].co = (wrap_frame, pose_loc.y)
@@ -1009,12 +1023,15 @@ def read_dts_file_with_animations(filepath, merge_verts=True, import_animations=
     if shape.sequences:
         seq_names = []
         seq_cyclic = []
+        seq_blend = []
         for seq in shape.sequences:
             name = shape.names[seq.name_index] if seq.name_index >= 0 else ""
             seq_names.append(name)
             seq_cyclic.append(seq.is_cyclic())
+            seq_blend.append(seq.is_blend())
         bpy.context.scene["dts_sequence_names"] = json.dumps(seq_names)
         bpy.context.scene["dts_sequence_cyclic"] = json.dumps(seq_cyclic)
+        bpy.context.scene["dts_sequence_blend"] = json.dumps(seq_blend)
 
     return shape
 
